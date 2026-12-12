@@ -47,7 +47,14 @@ Two entry points share the same capture/clean code:
      verdict can re-capture the page in keep-js mode (`--keep-js` forces it,
      `--no-keep-js` forbids it; auto-escalation needs esbuild + Playwright and
      is skipped under `--static`). Only the LLM plan sets it; heuristics never
-     escalate. Guarded by `evals/runtime.eval.ts` (fixtures in `shared.ts`
+     escalate. A wrong "no" is caught later by measurement: before committing a
+     static archive, `inspectArchive()` (render.ts) opens it and
+     `hiddenShare()` scores how much laid-out content is invisible (opacity 0 /
+     visibility hidden, over a grid so carousels and menus don't count);
+     at `MOSTLY_HIDDEN` or more, `finishArchive` throws and `archiveUrl`
+     retries with keep-js and the same plan. Real static archives score 0-6%,
+     a page waiting on its reveal script ~99%. Applies to `--no-llm` too.
+     The judgement itself is guarded by `evals/runtime.eval.ts` (fixtures in `shared.ts`
      `RUNTIME_FIXTURES` — the false cases are deliberately tempting).
   3. **Clean & localise** — junk is removed *before* assets are downloaded, so
      junk-only bytes are never fetched: `removeJunk()` (protecting the plan's
@@ -62,7 +69,7 @@ Two entry points share the same capture/clean code:
      for tests/evals that clean an already-captured DOM.
   4. **Package** — writes `index.html`, `plan.json`, `manifest.json`, and a
      `thumbnail.jpg` (live-render viewport when a browser ran, else a
-     screenshot of the staged archive via `thumbnailFromFile()`; excluded from
+     screenshot of the staged archive via `inspectArchive()`; excluded from
      the content hash so dedupe still works). After commit, both entry points
      (and agent mode) rebuild the **library index** — `src/library.ts` scans
      the slug folders' manifests and writes a browsable `index.html` at the

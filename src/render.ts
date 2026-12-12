@@ -266,13 +266,88 @@ export async function renderPage(url: string, opts: RenderOptions): Promise<Rend
   }
 }
 
+/** A piece of laid-out content (a line of text, an image) in page pixels. */
+export interface ContentBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Laid out but invisible: opacity 0 or visibility hidden. */
+  hidden: boolean;
+}
+
+const CELL = 20;
+
 /**
- * Screenshot an already-built archive's index.html — the thumbnail fallback
- * for captures that never opened a browser (static fetch, extension DOM).
- * Returns null when Playwright isn't installed or the render fails: the
- * library index simply shows no preview.
+ * How much of a page's laid-out content is invisible, from 0 to 1. Counted over
+ * a grid rather than by summing boxes, so a spot that shows anything counts as
+ * shown: the faded slides stacked under a carousel's current one, or a closed
+ * menu lying over the page, don't add up to a blank page.
  */
-export async function thumbnailFromFile(indexPath: string, timeoutMs = 20000): Promise<Buffer | null> {
+export function hiddenShare(boxes: ContentBox[]): number {
+  const cells = new Map<string, boolean>();
+  for (const b of boxes) {
+    for (let cy = Math.floor(b.y / CELL); cy * CELL < b.y + b.h; cy++) {
+      for (let cx = Math.floor(b.x / CELL); cx * CELL < b.x + b.w; cx++) {
+        const key = `${cx},${cy}`;
+        cells.set(key, (cells.get(key) ?? true) && b.hidden);
+      }
+    }
+  }
+  // Too little content to judge (a splash page, an error page).
+  if (cells.size < 30) return 0;
+  let hidden = 0;
+  for (const h of cells.values()) if (h) hidden++;
+  return hidden / cells.size;
+}
+
+// Collects ContentBox[] in the page. display:none has no boxes, so closed
+// menus and dialogs never count. Elements a CSS animation is driving are
+// taken as visible: an intro fade or a scroll-driven reveal needs no script.
+// A string, not a function: tsx adds helpers the page doesn't have.
+const CONTENT_BOXES = `(() => {
+  const memo = new Map();
+  const faded = (el) => {
+    if (!el) return false;
+    if (memo.has(el)) return memo.get(el);
+    const own = Number(getComputedStyle(el).opacity) < 0.05 && el.getAnimations().length === 0;
+    const out = own || faded(el.parentElement);
+    memo.set(el, out);
+    return out;
+  };
+  const hidden = (el) => faded(el) || (getComputedStyle(el).visibility !== 'visible' && el.getAnimations().length === 0);
+  const width = document.documentElement.clientWidth, boxes = [];
+  const add = (r, h) => {
+    const x = Math.max(0, r.left + scrollX), y = Math.max(0, r.top + scrollY);
+    const w = Math.min(width, r.right + scrollX) - x, hh = Math.min(50000, r.bottom + scrollY) - y;
+    if (w >= 4 && hh >= 4) boxes.push({ x, y, w, h: hh, hidden: h });
+  };
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  while (walk.nextNode()) {
+    const t = walk.currentNode;
+    if (!t.data.trim() || !t.parentElement) continue;
+    range.selectNodeContents(t);
+    const rects = range.getClientRects();
+    if (!rects.length) continue;
+    const h = hidden(t.parentElement);
+    for (const r of rects) add(r, h);
+  }
+  for (const el of document.querySelectorAll('img, video, picture, canvas, svg')) add(el.getBoundingClientRect(), hidden(el));
+  return boxes;
+})()`;
+
+/**
+ * Look at an already-built static archive the way a reader will: a screenshot
+ * of its index.html (the library thumbnail for captures that never opened a
+ * browser) and how much of its content is invisible. Null when Playwright
+ * isn't installed or the render fails — the library index then shows no
+ * preview, and nothing is concluded about the page.
+ */
+export async function inspectArchive(
+  indexPath: string,
+  timeoutMs = 20000,
+): Promise<{ thumbnail: Buffer; hiddenShare: number } | null> {
   let chromium: typeof import("playwright").chromium;
   try {
     chromium = (await import("playwright")).chromium;
@@ -285,7 +360,9 @@ export async function thumbnailFromFile(indexPath: string, timeoutMs = 20000): P
     const page = await browser.newPage();
     await page.goto(pathToFileURL(indexPath).href, { waitUntil: "load", timeout: timeoutMs });
     await page.waitForTimeout(500); // let fonts/first paint settle
-    return await page.screenshot({ type: "jpeg", quality: 60 });
+    const thumbnail = await page.screenshot({ type: "jpeg", quality: 60 });
+    const boxes = (await page.evaluate(CONTENT_BOXES)) as ContentBox[];
+    return { thumbnail, hiddenShare: hiddenShare(boxes) };
   } catch {
     return null;
   } finally {

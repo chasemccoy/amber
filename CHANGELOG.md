@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.12 — 2026-12-12
+
+- **A static archive that comes out blank is caught before it's saved.** Some
+  sites keep their content at `opacity: 0` until a script reveals it, so the
+  static copy has all the text and shows none of it. amber now opens the
+  finished copy and measures how much of its content is invisible; at 50% or
+  more it captures again in keep-js mode, reusing the same cleanup plan. This
+  covers the pages Claude's plan misjudges (agora.xyz got different answers on
+  different runs). With `--no-keep-js` or `--static`, or without esbuild, it
+  prints a warning instead. Needs Playwright, like the library thumbnails.
+
 ## 0.8.11 — 2026-12-12
 
 - **Deferred scripts run when they should in single-file keep-js archives.**

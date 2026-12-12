@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { CheerioAPI } from "cheerio";
 import { Capturer } from "./capture.js";
-import { renderPage, thumbnailFromFile } from "./render.js";
+import { inspectArchive, renderPage } from "./render.js";
 import { heuristicPlan, llmPlan, parsePlan } from "./planner.js";
 import { mediaTargets, removeJunk, stripStatic, swapMedia, type CleanReport } from "./clean.js";
 import {
@@ -232,7 +232,44 @@ async function resolvePlan(
   return heuristicPlan($);
 }
 
+/**
+ * A finished static archive hides at least this much of its content: the page
+ * waits for a script to reveal it (Framer Motion and AOS start sections at
+ * opacity 0), so without its JavaScript it reads as blank.
+ */
+const MOSTLY_HIDDEN = 0.5;
+
+/** Whether keep-js was left to amber to decide (neither forced nor forbidden). */
+const mayKeepJs = (opts: ArchiveOptions): boolean => opts.keepJs === undefined && (opts.autoKeepJs ?? true);
+
+/** Thrown by finishArchive before anything is committed; archiveUrl retries with keep-js. */
+class MostlyHiddenError extends Error {
+  constructor(readonly plan: CleanupPlan) {
+    super("the static archive is mostly invisible");
+  }
+}
+
 export async function archiveUrl(url: string, opts: ArchiveOptions): Promise<ArchiveResult> {
+  const log = (m: string) => opts.verbose && console.log(m);
+  try {
+    return await archiveOnce(url, opts);
+  } catch (err) {
+    if (!(err instanceof MostlyHiddenError)) throw err;
+    // Same judgement, corrected by what the static archive turned out to look
+    // like — and recorded that way, so replaying plan.json agrees.
+    const plan = { ...err.plan, preserveRuntime: true };
+    try {
+      return await archiveOnce(url, { ...opts, keepJs: true }, plan);
+    } catch (retryErr) {
+      const why = (retryErr instanceof Error ? retryErr.message : String(retryErr)).split("\n")[0];
+      log(`      keep-js capture failed (${why}); keeping the static archive`);
+      return await archiveOnce(url, { ...opts, autoKeepJs: false }, err.plan);
+    }
+  }
+}
+
+/** One capture attempt. `knownPlan` skips the planning call on a retry. */
+async function archiveOnce(url: string, opts: ArchiveOptions, knownPlan?: CleanupPlan): Promise<ArchiveResult> {
   const log = (m: string) => opts.verbose && console.log(m);
 
   // A Wayback URL, or --at, means "this page as it was": the archive is filed
@@ -262,7 +299,7 @@ export async function archiveUrl(url: string, opts: ArchiveOptions): Promise<Arc
   const staging = makeStagingDir(opts.outRoot);
 
   try {
-    if (wayback) return await archiveWayback(wayback, opts.at ?? wayback.timestamp, outDir, staging, opts);
+    if (wayback) return await archiveWayback(wayback, opts.at ?? wayback.timestamp, outDir, staging, opts, knownPlan);
 
     // 1. Capture page + assets. The default "auto" backend fetches statically
     // first and only boots Chromium when the page looks client-rendered, so a
@@ -332,7 +369,7 @@ export async function archiveUrl(url: string, opts: ArchiveOptions): Promise<Arc
     // wasn't forced either way, re-capture in keep-js mode — the initial
     // render lacks the deterministic-random seed and dense scroll that make
     // the recorded session replayable.
-    const plan = await resolvePlan(cap.$.html(), url, cap.$, opts);
+    const plan = knownPlan ?? (await resolvePlan(cap.$.html(), url, cap.$, opts));
     // (an explicit --static forbids the browser, so no escalation there)
     if (!keepJs && plan.preserveRuntime && opts.keepJs === undefined && (opts.autoKeepJs ?? true) && opts.backend !== "fetch") {
       if (!(await keepJsAvailable())) {
@@ -358,7 +395,7 @@ export async function archiveUrl(url: string, opts: ArchiveOptions): Promise<Arc
       }
     }
 
-    return await finishArchive(cap, url, outDir, { backend: usedBackend, backendMode: opts.backend }, { ...opts, keepJs, thumbnail }, plan);
+    return await finishArchive(cap, url, outDir, { backend: usedBackend, backendMode: opts.backend }, { ...opts, keepJs, thumbnail, mayKeepJs: mayKeepJs(opts) && opts.backend !== "fetch" }, plan);
   } catch (err) {
     fs.rmSync(staging, { recursive: true, force: true });
     throw err;
@@ -381,6 +418,7 @@ async function archiveWayback(
   outDir: string,
   staging: string,
   opts: ArchiveOptions,
+  knownPlan?: CleanupPlan,
 ): Promise<ArchiveResult> {
   const log = (m: string) => opts.verbose && console.log(m);
   const base = opts.wayback?.base;
@@ -408,7 +446,7 @@ async function archiveWayback(
   let cap = new Capturer(staging, capturerOpts);
   cap.loadRender({ html: page.html, finalUrl: page.originalUrl, baseUrl: page.originalUrl, resources: new Map() });
 
-  const plan = await resolvePlan(cap.$.html(), page.originalUrl, cap.$, opts);
+  const plan = knownPlan ?? (await resolvePlan(cap.$.html(), page.originalUrl, cap.$, opts));
   const snapshot = {
     snapshotAt: page.snapshotAt,
     wayback: { timestamp: page.timestamp, requested, url: waybackViewUrl(page.timestamp, page.originalUrl, base) },
@@ -459,7 +497,7 @@ async function archiveWayback(
     page.originalUrl,
     outDir,
     { backend: keepJs ? "wayback-render" : "wayback", backendMode: opts.backend },
-    { ...opts, keepJs, thumbnail, snapshot }, // null thumbnail -> finishArchive screenshots the reconstruction
+    { ...opts, keepJs, thumbnail, snapshot, mayKeepJs: mayKeepJs(opts) }, // null thumbnail -> finishArchive screenshots the reconstruction
     plan,
   );
 }
@@ -550,6 +588,8 @@ async function finishArchive(
     thumbnail?: Buffer | null;
     /** Wayback captures: the historical moment this snapshot is FROM. */
     snapshot?: { snapshotAt: string; wayback: WaybackProvenance };
+    /** The caller can retry in keep-js mode if this static archive reads as blank. */
+    mayKeepJs?: boolean;
   },
   plan: CleanupPlan,
 ): Promise<ArchiveResult> {
@@ -646,7 +686,16 @@ async function finishArchive(
   // else a screenshot of the just-built archive itself (skipped silently
   // without Playwright). Excluded from the content hash — screenshot bytes
   // vary per render and must not defeat dedupe.
-  const thumb = opts.thumbnail ?? (await thumbnailFromFile(path.join(staging, "index.html")));
+  const look = opts.keepJs && opts.thumbnail ? null : await inspectArchive(path.join(staging, "index.html"));
+  if (!opts.keepJs && look && look.hiddenShare >= MOSTLY_HIDDEN) {
+    const seen = `${Math.round(look.hiddenShare * 100)}% of the static archive's content is invisible without the page's JavaScript`;
+    if (opts.mayKeepJs && (await keepJsAvailable())) {
+      log(`      [keep-js] ${seen} — re-capturing in keep-js mode`);
+      throw new MostlyHiddenError(plan);
+    }
+    log(`      warning: ${seen} — try --keep-js`);
+  }
+  const thumb = opts.thumbnail ?? look?.thumbnail;
   if (thumb) fs.writeFileSync(path.join(staging, "thumbnail.jpg"), thumb);
 
   const contentHash = stableHash ?? hashSnapshotContent(staging);

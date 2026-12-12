@@ -124,7 +124,9 @@ art piece.
 
 For these, amber has **keep-js mode**. By default Claude decides per page: the
 plan carries a `preserveRuntime` judgement, and when it's true the pipeline re-captures in keep-js mode
-automatically. `--keep-js` forces it on; `--no-keep-js` forbids it.
+automatically. As a backstop, amber checks each finished static archive, and if
+most of its content is invisible without JavaScript it switches to keep-js mode
+too. `--keep-js` forces it on; `--no-keep-js` forbids it.
 
 What it does:
 
