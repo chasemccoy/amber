@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.11 — 2026-12-12
+
+- **Deferred scripts run when they should in single-file keep-js archives.**
+  Browsers ignore `defer` on inline scripts, so `<script defer src>` ran before
+  the page had been parsed. Next.js sites that read `#__NEXT_DATA__` crashed on
+  load (agora.xyz). Deferred scripts now run at the end of `<body>`, in order.
+- **Single-file archives store large assets once.** Anything 32KB or bigger
+  that the page itself already holds — an image, a CSS background, a
+  stylesheet — is referenced by the asset map instead of copied into it.
+  agora.xyz went from 74MB to 32MB, butterfly.so/pond from 33MB to 4.5MB.
+- Images whose `srcset` is set by script resolve to the archived copies.
+- Image-resizing URLs (`/_next/image?url=…`) only match recordings of the same
+  image. Ignoring the query could have substituted a different picture.
+- Stylesheets keep their `media` query when inlined.
+
 ## 0.8.10 — 2026-10-17
 
 - Follow-up to 0.8.9's SVG sprite support: server-rendered `<use>`

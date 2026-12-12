@@ -90,6 +90,12 @@ Two entry points share the same capture/clean code:
   The inliner STREAMS the output (DOM holds `@@AMBER[rel]@@` tokens, expanded
   from disk in slices) — building the base64 in-memory OOMs Node on real
   sites; when it writes index.html itself, finishArchive must not clobber it.
+  Assets ≥32KB that the DOM already holds are stored once: their asset-map
+  entry is a pointer (`@dom:<id>:src|poster|css|url:<n>`) the shim resolves
+  from the element. The `url:<n>` ordinal counts `url(data:` in the <style>'s
+  text, so the build-side count and the shim's must stay in step. Inlined
+  `defer` scripts move to the end of <body> (`defer` is ignored without src),
+  after `window.__amberParsed()` has collected those payloads.
   Past `INLINE_CAP_BYTES` (200MB raw; `AMBER_INLINE_CAP` overrides, mainly for
   testing) the folder layout is kept plus a double-clickable
   `View archive.command` (a `#!/bin/sh` wrapper around `node -e` — running the

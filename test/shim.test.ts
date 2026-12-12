@@ -71,11 +71,11 @@ interface Sandbox {
 function runShim(
   shimSrc: string,
   replayJson: string,
-  opts?: { href?: string; realFetch?: (...a: any[]) => any; assetMap?: boolean },
+  opts?: { href?: string; realFetch?: (...a: any[]) => any; assetMap?: boolean; map?: Record<string, string> },
 ) {
   const els: Record<string, { textContent: string }> = {
     "amber-replay-data": { textContent: replayJson },
-    ...(opts?.assetMap === false ? {} : { "amber-asset-map": { textContent: ASSET_MAP_JSON } }),
+    ...(opts?.assetMap === false ? {} : { "amber-asset-map": { textContent: opts?.map ? JSON.stringify(opts.map) : ASSET_MAP_JSON } }),
   };
   const historyCalls: Array<{ fn: string; url: any }> = [];
 
@@ -585,4 +585,76 @@ test("shim inlines external SVG sprites referenced by <use> and points them at #
   missing._tag = "use";
   missing.setAttribute("href", "https://elsewhere.example/icons.svg#x");
   assert.equal(missing.attrs["href"], "data:,", "unrecorded external sprite fails closed");
+});
+
+test("shim resolves @dom: map entries from the document, replaying loads that came too early", async () => {
+  const { shimSrc, replayJson } = await buildShim();
+  const sb = runShim(shimSrc, replayJson, {
+    map: {
+      "https://example.com/hero.png": "@dom:0:src",
+      "https://example.com/bg.png": "@dom:1:url:1",
+      "https://example.com/gone.png": "@dom:9:src",
+    },
+  });
+  const inDom: Record<string, any> = {};
+  sb.document.querySelector = (sel: string) => inDom[/"(\d+)"/.exec(sel)![1]!] ?? null;
+
+  // Before the body is parsed: fail closed for now, not for good.
+  const early = new sb.HTMLImageElement();
+  early.src = "/hero.png";
+  const moved = new sb.HTMLImageElement();
+  moved.src = "/hero.png";
+  moved.src = "data:image/gif;base64,AAAA"; // the app changed its mind
+  const st = new sb.CSSStyleDeclaration();
+  st.backgroundImage = "url(/bg.png)";
+  const never = new sb.HTMLImageElement();
+  never.src = "/gone.png";
+  assert.equal(early._src, "data:,");
+
+  const hero = new sb.Element();
+  hero.attrs.src = "data:image/png;base64,SEVSTw==";
+  inDom["0"] = hero;
+  inDom["1"] = { textContent: "a{background:url(data:image/png;base64,QQ==)}b{background:url(data:image/png;base64,Qg==)}" };
+  sb.__amberParsed();
+
+  assert.equal(early._src, "data:image/png;base64,SEVSTw==", "replayed once its payload was parsed");
+  assert.equal(moved._src, "data:image/gif;base64,AAAA", "a newer value is not overwritten");
+  assert.equal(st.props["background-image"], "url(data:image/png;base64,Qg==)", "the nth data: URI of a <style>");
+  assert.equal(never._src, "data:,", "a dangling reference stays closed");
+
+  // The payload was read at parse time; the app swapping the attribute later
+  // doesn't lose it.
+  hero.attrs.src = "data:,swapped";
+  const late = new sb.HTMLImageElement();
+  late.src = "https://example.com/hero.png?w=2";
+  assert.equal(late._src, "data:image/png;base64,SEVSTw==");
+});
+
+test("shim maps srcset candidates, and never swaps images on a ?url= resizing endpoint", async () => {
+  const { shimSrc, replayJson } = await buildShim();
+  const sb = runShim(shimSrc, replayJson, {
+    map: {
+      "https://example.com/_next/image?url=%2Fa.png&w=32&q=75": "data:image/png;base64,QTMy",
+      "https://example.com/_next/image?url=%2Fa.png&w=64&q=75": "data:image/png;base64,QTY0",
+      "https://example.com/_next/image?url=%2Fb.png&w=64&q=75": "data:image/png;base64,QjY0",
+      "https://example.com/app.css?v=1": "data:text/css;base64,QQ==",
+    },
+  });
+  const set = (name: string, value: string) => {
+    const img = new sb.HTMLImageElement();
+    img.setAttribute(name, value);
+    return img.attrs[name];
+  };
+  // agora.xyz regression: React re-rendered next/image tags, and srcset went
+  // straight to the live paths.
+  assert.equal(
+    set("srcset", "/_next/image?url=%2Fa.png&w=32&q=75 1x, /_next/image?url=%2Fa.png&w=64&q=75 2x, /_next/image?url=%2Fa.png&w=999&q=75 3x"),
+    "data:image/png;base64,QTMy 1x, data:image/png;base64,QTY0 2x",
+    "recorded candidates kept, unrecorded ones dropped",
+  );
+  assert.equal(set("srcset", "/_next/image?url=%2Fb.png&w=828&q=75 828w"), "data:image/png;base64,QjY0 828w", "another size of the same image");
+  assert.equal(set("srcset", "/_next/image?url=%2Fc.png&w=64&q=75 1x"), "", "nothing recorded: fall back to src");
+  assert.equal(set("src", "/_next/image?url=%2Fb.png&w=32&q=75"), "data:image/png;base64,QjY0");
+  assert.equal(set("src", "/_next/image?url=%2Fc.png&w=64&q=75"), "data:,", "a different image is not a substitute");
+  assert.equal(set("src", "/app.css?v=2"), "data:text/css;base64,QQ==", "cache-busters still match");
 });

@@ -372,6 +372,14 @@ async function fillNumericSequences(
 export const INLINE_CAP_BYTES = 200 * 1024 * 1024;
 
 /** url(...) inside CSS — local copy of capture.ts's pattern to avoid a cycle. */
+/**
+ * Assets at least this big are stored once in a single-file archive: when the
+ * DOM already carries the payload, the asset map points at it ("@dom:…")
+ * instead of holding a second base64 copy. Small ones stay in the map, where
+ * they are available to scripts that run before the body has been parsed.
+ */
+const DOM_REF_MIN_BYTES = 32 * 1024;
+
 const CSS_URL = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
 
 /**
@@ -421,6 +429,23 @@ export function finalizeKeepJsDelivery(
       return isAssetRef(rel) ? `url(${token(rel)})` : m;
     });
 
+  // Elements the asset map may point into. <noscript>/<template> content is
+  // parsed as elements here but is inert text in the browser.
+  const live = (el: Parameters<typeof $>[0]) => $(el).closest("noscript, template").length === 0;
+  const sizeOf = (rel: string): number => {
+    try {
+      return fs.statSync(path.join(rootDir, rel.split("/").join(path.sep))).size;
+    } catch {
+      return -1;
+    }
+  };
+  const domRef = new Map<string, string>();
+  let nextId = 0;
+  const idOf = (el: Parameters<typeof $>[0]): string => {
+    if (!$(el).attr("data-amber-id")) $(el).attr("data-amber-id", String(nextId++));
+    return $(el).attr("data-amber-id")!;
+  };
+
   // 1. Stylesheet links -> <style> (their url() refs resolved + tokenized).
   for (const el of $("link[rel~='stylesheet'][href]").toArray()) {
     const href = $(el).attr("href")!;
@@ -432,7 +457,12 @@ export function finalizeKeepJsDelivery(
     } catch {
       continue;
     }
-    $(el).replaceWith(`<style>${tokenizeCssUrls(css, path.posix.dirname(href))}</style>`);
+    const style = $(`<style>${tokenizeCssUrls(css, path.posix.dirname(href))}</style>`);
+    const media = $(el).attr("media");
+    if (media) style.attr("media", media);
+    const usable = live(el);
+    $(el).replaceWith(style);
+    if (usable && !domRef.has(href)) domRef.set(href, `@dom:${idOf(style)}:css`);
   }
 
   // 2. Local scripts (the flattened bundle) -> inline. "</script" inside JS
@@ -447,9 +477,15 @@ export function finalizeKeepJsDelivery(
   } catch {
     /* no map (tests / no runtime pass) — scripts inline without provenance */
   }
+  // Browsers ignore `defer` on a script without src, so a deferred script
+  // inlined where it stood would run before the body exists (Next.js pages
+  // read #__NEXT_DATA__ from it and die). Collect them, to run at the end of
+  // <body> in document order — after parsing, as defer promised.
+  const deferred: Array<Parameters<typeof $>[0]> = [];
   for (const el of $("script[src]").toArray()) {
     const src = $(el).attr("src")!;
     if (!isAssetRef(src)) continue;
+    if ($(el).attr("defer") !== undefined && $(el).attr("async") === undefined && live(el)) deferred.push(el);
     const abs = path.join(rootDir, src.split("/").join(path.sep));
     let js: string;
     try {
@@ -488,6 +524,27 @@ export function finalizeKeepJsDelivery(
     if (css) $(el).html(tokenizeCssUrls(css, "."));
   }
 
+  // Which big payloads does the DOM itself now hold? (After step 3, so every
+  // reference is a token and the ordinals below match the expanded file.)
+  for (const el of $("img[src], video[src], audio[src], source[src], video[poster]").toArray()) {
+    if (!live(el)) continue;
+    for (const attr of ["src", "poster"]) {
+      const rel = /^@@AMBER\[([^\]]+)\]@@$/.exec($(el).attr(attr) ?? "")?.[1];
+      if (rel && !domRef.has(rel) && sizeOf(rel) >= DOM_REF_MIN_BYTES) domRef.set(rel, `@dom:${idOf(el)}:${attr}`);
+    }
+  }
+  for (const el of $("style").toArray()) {
+    if (!live(el)) continue;
+    // The shim finds the payload by counting "url(data:" in the same text.
+    let n = 0;
+    for (const m of ($(el).html() ?? "").matchAll(/url\((?:data:|@@AMBER\[([^\]]+)\]@@)/g)) {
+      const rel = m[1];
+      if (rel !== undefined && sizeOf(rel) < 0) continue; // expands to a bare path, not a data: URI
+      if (rel && !domRef.has(rel) && sizeOf(rel) >= DOM_REF_MIN_BYTES) domRef.set(rel, `@dom:${idOf(el)}:url:${n}`);
+      n++;
+    }
+  }
+
   // 4. The runtime asset map: values become tokens so the shim's src patches
   // hand the app same-origin data: resources after expansion.
   const mapEl = $("#amber-asset-map");
@@ -501,11 +558,18 @@ export function finalizeKeepJsDelivery(
       // A stylesheet the app loads at runtime becomes a data: URI, and a
       // data: URI has no directory: its relative url()s (fonts, images) would
       // resolve to nothing. Give the shim a copy with those refs inlined.
-      map[url] = /\.css$/i.test(rel) ? token(selfContainedCss(rootDir, rel)) : token(rel);
+      map[url] = domRef.get(rel) ?? (/\.css$/i.test(rel) ? token(selfContainedCss(rootDir, rel)) : token(rel));
     }
     // data: URIs are pure base64 + mime — valid inside JSON strings unescaped.
     mapEl.html(JSON.stringify(map).replace(/</g, "\\u003c"));
   }
+
+  // The body is parsed up to here: let the shim collect the payloads the map
+  // points at (before app code can change them), then run deferred scripts,
+  // then the flattened module bundle — modules are deferred too.
+  if (domRef.size > 0) $("body").append('<script data-amber="parsed">window.__amberParsed&&window.__amberParsed()</script>');
+  const bundle = $('script[data-amber="bundle"]').toArray();
+  for (const el of [...deferred, ...bundle]) $("body").append($(el));
 
   // 5. Serialize (small — tokens, not payloads) and stream-expand to disk.
   streamExpandTokens($.html(), rootDir, path.join(rootDir, "index.html"));
@@ -984,17 +1048,101 @@ const REPLAY_SHIM = `${SEEDED_RANDOM_SNIPPET}
     assetMap = JSON.parse(el.textContent);
     return assetMap;
   };
+  // "@dom:<id>:<where>" entries: the payload already sits in the document, so
+  // the map only says where — an element's attribute, a <style>'s text, or the
+  // nth data: URI inside one. Collected once when the body has been parsed;
+  // until then looked up live, and a load that comes before its payload has
+  // been parsed is replayed afterwards.
+  var refEls = {}, refVals = {}, parsed = false, pending = false, later = [];
+  var refEl = function (id) {
+    if (!refEls[id] && typeof document.querySelector === 'function') {
+      refEls[id] = document.querySelector('[data-amber-id="' + id + '"]');
+    }
+    return refEls[id];
+  };
+  var resolveRef = function (v) {
+    if (typeof v !== 'string' || v.slice(0, 5) !== '@dom:') return v;
+    if (refVals[v]) return refVals[v];
+    var bits = v.split(':');
+    var el = refEl(bits[1]);
+    if (!el) { if (!parsed) pending = true; return 'data:,'; }
+    var out = null;
+    if (bits[2] === 'css') {
+      out = URL.createObjectURL(new Blob([el.textContent], { type: 'text/css' }));
+    } else if (bits[2] === 'url') {
+      var text = el.textContent, at = -1;
+      for (var n = 0; n <= Number(bits[3]); n++) {
+        at = text.indexOf('url(data:', at + 1);
+        if (at === -1) break;
+      }
+      if (at !== -1) out = text.slice(at + 4, text.indexOf(')', at));
+    } else {
+      out = el.getAttribute(bits[2]);
+    }
+    if (!out) return 'data:,';
+    return (refVals[v] = out);
+  };
+  var markParsed = function () {
+    if (parsed) return;
+    var m = getAssetMap();
+    for (var k in m) {
+      var v = m[k];
+      if (typeof v !== 'string' || v.slice(0, 5) !== '@dom:') continue;
+      // Attributes are read now, before app code swaps them; <style> elements
+      // are only held on to, since their text is extracted when needed.
+      if (/:(src|poster)$/.test(v)) resolveRef(v);
+      else refEl(v.split(':')[1]);
+    }
+    parsed = true;
+    var todo = later;
+    later = [];
+    todo.forEach(function (redo) { try { redo(); } catch (_) {} });
+  };
+  window.__amberParsed = function () { delete window.__amberParsed; markParsed(); };
+  if (document.addEventListener) document.addEventListener('DOMContentLoaded', markParsed);
+  // Run map(v); if it needed a payload that isn't parsed yet, schedule redo —
+  // skipped when the app has set something else in the meantime.
+  var mapOrDefer = function (map, v, current, redo) {
+    pending = false;
+    var out = map(v);
+    if (pending) {
+      pending = false;
+      later.push(function () { if (String(current()).indexOf('data:,') !== -1) redo(); });
+    }
+    return out;
+  };
   var byBasename = null;
   // Fail closed: an empty data: URI. A kept script that constructs a URL the
   // recording doesn't cover must load NOTHING — not reach out to the live web.
   var BLOCKED = 'data:,';
+  var queryOf = function (u) {
+    var out = {}, i = u.indexOf('?');
+    if (i !== -1) u.slice(i + 1).split('&').forEach(function (p) {
+      var e = p.indexOf('=');
+      if (e > 0) out[p.slice(0, e)] = p.slice(e + 1);
+    });
+    return out;
+  };
   var mapAsset = function (v) {
     if (typeof v !== 'string' || !v || /^(data:|blob:|file:|#|assets\\/)/.test(v)) return v;
     var m = getAssetMap();
     var abs = normalize(v);
-    if (m[abs]) return m[abs];
+    if (m[abs]) return resolveRef(m[abs]);
     var q = stripQ(abs);
-    for (var k in m) { if (stripQ(k) === q) return m[k]; }
+    // Same path, different query: usually a cache-buster, so any recording
+    // will do — but prefer the one sharing most parameters, and never cross
+    // images on a resizing endpoint, where ?url= IS the identity
+    // (/_next/image?url=/a.png&w=640 is not /_next/image?url=/b.png&w=640).
+    var params = queryOf(abs), same = null, shared = -1;
+    for (var k in m) {
+      if (stripQ(k) !== q) continue;
+      var have0 = queryOf(k), hits = 0;
+      if ((params.url || have0.url) && params.url !== have0.url) continue;
+      for (var pk in params) { if (have0[pk] === params[pk]) hits++; }
+      if (hits > shared) { shared = hits; same = k; }
+    }
+    if (same) return resolveRef(m[same]);
+    if (params.url) return /^https?:/i.test(abs) ? BLOCKED : v;
     // Nearest-variant fallback: responsive variants pick a size bucket from the
     // viewport (/films/x/768/f_1.webp vs the recorded /1536/). Same filename,
     // most shared path segments wins.
@@ -1014,10 +1162,27 @@ const REPLAY_SHIM = `${SEEDED_RANDOM_SNIPPET}
       for (var j = 0; j < want.length; j++) { if (have.indexOf(want[j]) !== -1) score++; }
       if (score > bestScore) { bestScore = score; best = cands[i]; }
     }
-    if (best) return m[best];
+    if (best) return resolveRef(m[best]);
     // No recorded equivalent. Block http(s) loads outright; leave everything
     // else (relative oddities) to fail against the local filesystem.
     return /^https?:/i.test(abs) ? BLOCKED : v;
+  };
+  // srcset: keep the candidates that were recorded. The browser picks one by
+  // itself, so a candidate left pointing at the live path is a broken image on
+  // any screen that prefers it.
+  var mapSrcset = function (v) {
+    if (typeof v !== 'string' || !v.trim()) return v;
+    var m = getAssetMap(), exact = [], near = null;
+    v.trim().split(/,\\s+/).forEach(function (part) {
+      var bits = part.trim().split(/\\s+/);
+      if (!bits[0]) return;
+      var local = /^(data:|blob:|assets\\/)/.test(bits[0]);
+      var out = local ? bits[0] : mapAsset(bits[0]);
+      var cand = [out].concat(bits.slice(1)).join(' ');
+      if (local || m[normalize(bits[0])]) exact.push(cand);
+      else if (!near && out !== BLOCKED && out !== bits[0]) near = cand;
+    });
+    return exact.length ? exact.join(', ') : near || '';
   };
   var patchProp = function (proto, prop, map) {
     var d = Object.getOwnPropertyDescriptor(proto, prop);
@@ -1025,11 +1190,16 @@ const REPLAY_SHIM = `${SEEDED_RANDOM_SNIPPET}
     map = map || mapAsset;
     Object.defineProperty(proto, prop, {
       get: d.get,
-      set: function (v) { d.set.call(this, map(v)); },
+      set: function (v) {
+        var self = this;
+        d.set.call(self, mapOrDefer(map, v, function () { return d.get.call(self); }, function () { d.set.call(self, map(v)); }));
+      },
       configurable: true,
     });
   };
   if (window.HTMLImageElement) patchProp(HTMLImageElement.prototype, 'src');
+  if (window.HTMLImageElement) patchProp(HTMLImageElement.prototype, 'srcset', mapSrcset);
+  if (window.HTMLSourceElement) patchProp(HTMLSourceElement.prototype, 'srcset', mapSrcset);
   if (window.HTMLMediaElement) patchProp(HTMLMediaElement.prototype, 'src');
   if (window.HTMLSourceElement) patchProp(HTMLSourceElement.prototype, 'src');
   if (window.HTMLVideoElement) patchProp(HTMLVideoElement.prototype, 'poster');
@@ -1052,7 +1222,10 @@ const REPLAY_SHIM = `${SEEDED_RANDOM_SNIPPET}
     var origSetProperty = styleProto.setProperty;
     if (typeof origSetProperty === 'function') {
       styleProto.setProperty = function (name, value, priority) {
-        return origSetProperty.call(this, name, mapCss(value), priority);
+        var self = this;
+        var out = mapOrDefer(mapCss, value, function () { return self.getPropertyValue(name); },
+          function () { origSetProperty.call(self, name, mapCss(value), priority); });
+        return origSetProperty.call(self, name, out, priority);
       };
     }
     ['cssText', 'background', 'backgroundImage', 'borderImage', 'borderImageSource',
@@ -1064,7 +1237,7 @@ const REPLAY_SHIM = `${SEEDED_RANDOM_SNIPPET}
       var kebab = p.replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); });
       Object.defineProperty(styleProto, p, {
         get: function () { return this.getPropertyValue(kebab); },
-        set: function (v) { origSetProperty.call(this, kebab, mapCss(v)); },
+        set: function (v) { this.setProperty(kebab, v); },
         configurable: true,
       });
     });
@@ -1112,7 +1285,7 @@ const REPLAY_SHIM = `${SEEDED_RANDOM_SNIPPET}
       var m = getAssetMap();
       var v = m[abs];
       if (!v) { var q = stripQ(abs); for (var k in m) { if (stripQ(k) === q) { v = m[k]; break; } } }
-      var text = v && spriteText(v);
+      var text = v && spriteText(resolveRef(v));
       if (text && typeof DOMParser === 'function') {
         try {
           var src = new DOMParser().parseFromString(text, 'image/svg+xml').documentElement;
@@ -1148,8 +1321,14 @@ const REPLAY_SHIM = `${SEEDED_RANDOM_SNIPPET}
     // remapping (and fail-closing) an <a href> would destroy normal links.
     var isLoad = n === 'src' || n === 'poster' ||
       ((n === 'href' || n === 'xlink:href') && (tag === 'LINK' || tag === 'USE'));
-    if (isLoad && typeof value === 'string') value = mapAsset(value);
-    else if (n === 'style') value = mapCss(value);
+    var map = isLoad && typeof value === 'string' ? mapAsset
+      : n === 'style' ? mapCss
+      : (n === 'srcset' || n === 'imagesrcset') && typeof value === 'string' ? mapSrcset : null;
+    if (map) {
+      var self = this, raw = value;
+      value = mapOrDefer(map, raw, function () { return self.getAttribute(name); },
+        function () { origSetAttr.call(self, name, map(raw)); });
+    }
     return origSetAttr.call(this, name, value);
   };
   if (origSetAttrNS) {

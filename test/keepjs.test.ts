@@ -346,3 +346,65 @@ test("applyKeepJs inlines server-rendered SVG sprites and points <use> at the lo
   assert.equal($('use[href="#local"]').length, 1);
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test("finalizeKeepJsDelivery runs inlined deferred scripts after the body, in document order", () => {
+  // agora.xyz regression: Next.js defers its chunks and reads #__NEXT_DATA__
+  // from the end of <body>; inlined in place they ran first and crashed.
+  const root = tmpdir();
+  fs.mkdirSync(path.join(root, "assets/static"), { recursive: true });
+  for (const n of ["one", "two", "plain", "async", "mod"]) fs.writeFileSync(path.join(root, `assets/static/${n}.js`), `run("${n}")`);
+  const $ = cheerio.load(`<html><head>
+    <script src="assets/static/one.js" defer></script>
+    <script src="assets/static/plain.js"></script>
+    <script src="assets/static/async.js" async defer></script>
+    <script src="assets/static/two.js" defer nomodule></script>
+    <script data-amber="bundle" src="assets/static/mod.js"></script>
+  </head><body><div id="app"></div><script id="__NEXT_DATA__" type="application/json">{}</script></body></html>`);
+  finalizeKeepJsDelivery($, root, emptyReport());
+
+  const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+  const at = (s: string) => html.indexOf(s);
+  assert.ok(at('run("plain")') < at("<body"), "blocking scripts stay put");
+  assert.ok(at('run("async")') < at("<body"), "async wins over defer");
+  assert.ok(at("__NEXT_DATA__") < at('run("one")'), "deferred scripts see the whole body");
+  assert.ok(at('run("one")') < at('run("two")') && at('run("two")') < at('run("mod")'), "document order, then modules");
+  assert.match(html, /<script[^>]*nomodule[^>]*>run\("two"\)/, "nomodule survives the move");
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("finalizeKeepJsDelivery stores a big asset once and points the asset map at it", () => {
+  const root = tmpdir();
+  fs.mkdirSync(path.join(root, "assets/images"), { recursive: true });
+  fs.mkdirSync(path.join(root, "assets/static"), { recursive: true });
+  const big = (c: string) => Buffer.alloc(40 * 1024, c);
+  fs.writeFileSync(path.join(root, "assets/images/hero.png"), big("h"));
+  fs.writeFileSync(path.join(root, "assets/images/bg.png"), big("b"));
+  fs.writeFileSync(path.join(root, "assets/images/lazy.png"), big("z"));
+  fs.writeFileSync(path.join(root, "assets/images/icon.png"), "tiny");
+  fs.writeFileSync(
+    path.join(root, "assets/static/site.css"),
+    ".a{background:url(missing.png)}.i{background:url(../images/icon.png)}.b{background:url(../images/bg.png)}",
+  );
+  const urls = { hero: "images/hero.png", bg: "images/bg.png", lazy: "images/lazy.png", icon: "images/icon.png", css: "static/site.css" };
+  const map = Object.fromEntries(Object.entries(urls).map(([k, v]) => [`https://example.com/${k}`, `assets/${v}`]));
+  const $ = cheerio.load(`<html><head>
+    <script type="application/json" id="amber-asset-map">${JSON.stringify(map)}</script>
+    <link rel="stylesheet" href="assets/static/site.css" media="print">
+  </head><body><noscript><img src="assets/images/lazy.png"></noscript><img src="assets/images/hero.png"></body></html>`);
+  finalizeKeepJsDelivery($, root, emptyReport());
+
+  const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+  const out = JSON.parse(/id="amber-asset-map">([\s\S]*?)<\/script>/.exec(html)![1]!) as Record<string, string>;
+  const copies = (c: string) => html.split(big(c).toString("base64")).length - 1;
+  assert.equal(copies("h"), 1, "<img> payload stored once");
+  assert.equal(copies("b"), 1, "CSS background stored once");
+  assert.match(out["https://example.com/hero"]!, /^@dom:\d+:src$/);
+  assert.match(out["https://example.com/css"]!, /^@dom:\d+:css$/);
+  // bg.png is the second data: URI: missing.png never becomes one.
+  assert.match(out["https://example.com/bg"]!, /^@dom:\d+:url:1$/);
+  assert.match(out["https://example.com/icon"]!, /^data:image\/png/, "small assets stay in the map");
+  assert.match(out["https://example.com/lazy"]!, /^data:image\/png/, "<noscript> is inert text in a browser — not a place to point at");
+  assert.match(html, /<style[^>]*media="print"/, "a stylesheet keeps its media query");
+  assert.match(html, /__amberParsed\(\)<\/script>/);
+  fs.rmSync(root, { recursive: true, force: true });
+});
