@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.9.0 — 2026-12-27
+
+- **Every archive is checked after it's built.** amber opens the finished page
+  with the network blocked and reports anything it still loads from the live
+  web and any file that's missing. The result is printed and saved as
+  `selfCheck` in `manifest.json`; a problem never stops the archive being saved.
+- **New `amber verify`** runs the same check over saved archives: all of them,
+  older versions included, or the ones you name. It changes nothing and exits 1
+  if any archive has a problem. It also finds half-copied archives.
+- Pages are opened as a desktop, a dark high-density display and a phone, since
+  a browser only fetches the images the current screen needs. Embedded
+  third-party pages (`<iframe>`) and script errors are listed as notes. Content
+  that loads only on hover or click isn't seen. Needs Playwright; without it,
+  `amber verify` checks files only.
+
+- **Keep-js archives keep scripts that load later.** Apps built with webpack
+  fetch chunks on demand and remove the tags once they've run; amber dropped
+  those chunks, and its URL mapping also missed the `TrustedScriptURL` objects
+  Next.js assigns to `script.src`. The new check caught it on jimmyhmiller.com.
+- Pictures inside SVG graphics (`<image href>`) are saved. They were left
+  pointing at the live site in every mode.
+
+  Prompted by Alex Chan's
+  [Verifying my web archives with Playwright](https://alexwlchan.net/2026/verifying-web-archives/).
+
 ## 0.8.12 — 2026-12-12
 
 - **A static archive that comes out blank is caught before it's saved.** Some

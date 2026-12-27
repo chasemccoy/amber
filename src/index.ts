@@ -8,3 +8,4 @@ export { AmberError } from "./errors.js";
 export type { ArchiveOptions, ArchiveResult, DomCapture, DomArchiveOptions } from "./pipeline.js";
 export type { CleanupPlan, MediaEmbed, Asset, CaptureOptions } from "./types.js";
 export type { CleanReport } from "./clean.js";
+export type { VerifyReport } from "./verify.js";

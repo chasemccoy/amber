@@ -466,6 +466,12 @@ test("shim setAttribute remaps loads but never touches <a href>", async () => {
   link.setAttribute("href", "https://example.com/img/pic.png");
   assert.equal(link.attrs["href"], "assets/images/pic-abc.png");
 
+  // Pictures inside an SVG graphic load through href (anthropic.com).
+  const pic = new sb.Element();
+  pic._tag = "image";
+  pic.setAttribute("href", "https://example.com/img/pic.png");
+  assert.equal(pic.attrs["href"], "assets/images/pic-abc.png");
+
   const img = new sb.HTMLImageElement();
   img.setAttribute("src", "https://tracker.example/pixel.gif");
   assert.equal(img.attrs["src"], "data:,");
@@ -657,4 +663,24 @@ test("shim maps srcset candidates, and never swaps images on a ?url= resizing en
   assert.equal(set("src", "/_next/image?url=%2Fb.png&w=32&q=75"), "data:image/png;base64,QjY0");
   assert.equal(set("src", "/_next/image?url=%2Fc.png&w=64&q=75"), "data:,", "a different image is not a substitute");
   assert.equal(set("src", "/app.css?v=2"), "data:text/css;base64,QQ==", "cache-busters still match");
+});
+
+test("shim maps TrustedScriptURL objects like strings", async () => {
+  // jimmyhmiller.com regression: Next's webpack runtime sets script.src to a
+  // TrustedScriptURL, which went straight past the string-only mapping.
+  const { shimSrc, replayJson } = await buildShim();
+  const sb = runShim(shimSrc, replayJson);
+  class TrustedScriptURL {
+    constructor(private readonly url: string) {}
+    toString() {
+      return this.url;
+    }
+  }
+  sb.TrustedScriptURL = TrustedScriptURL;
+  const s1 = new sb.HTMLScriptElement();
+  s1.src = new TrustedScriptURL("https://cdn.example.net/lib/jquery.min.js");
+  assert.equal(s1._src, "assets/static/jquery.min-abc.js");
+  const s2 = new sb.HTMLScriptElement();
+  s2.setAttribute("src", new TrustedScriptURL("/unrecorded.js"));
+  assert.equal(s2.attrs["src"], "data:,", "still fails closed");
 });

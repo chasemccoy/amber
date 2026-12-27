@@ -6,6 +6,7 @@ import * as path from "node:path";
 import type { CheerioAPI } from "cheerio";
 import { Capturer } from "./capture.js";
 import { inspectArchive, renderPage } from "./render.js";
+import { describeReport, launchForVerify, verifyArchive, type VerifyReport } from "./verify.js";
 import { heuristicPlan, llmPlan, parsePlan } from "./planner.js";
 import { mediaTargets, removeJunk, stripStatic, swapMedia, type CleanReport } from "./clean.js";
 import {
@@ -143,6 +144,8 @@ export interface ArchiveResult {
   keepJs?: KeepJsReport;
   /** Present for Wayback captures: which historical capture was archived. */
   snapshot?: { snapshotAt: string; wayback: WaybackProvenance };
+  /** Whether the finished archive is self-contained. Absent without Playwright. */
+  selfCheck?: VerifyReport;
 }
 
 export interface WaybackProvenance {
@@ -717,7 +720,28 @@ async function finishArchive(
     cleanReport,
     ...(keepJsReport ? { keepJs: keepJsReport } : {}),
   };
-  fs.writeFileSync(path.join(staging, "manifest.json"), JSON.stringify(manifest, null, 2));
+  const writeManifest = (extra: object = {}) =>
+    fs.writeFileSync(path.join(staging, "manifest.json"), JSON.stringify({ ...manifest, ...extra }, null, 2));
+  writeManifest();
+
+  // Does it stand on its own? Checked on the finished archive, before it's
+  // committed, and recorded; a problem is reported but never blocks a save.
+  let selfCheck: VerifyReport | null = null;
+  const browser = await launchForVerify();
+  if (browser) {
+    try {
+      selfCheck = await verifyArchive(staging, browser);
+      const { browser: _, ...found } = selfCheck;
+      writeManifest({ selfCheck: found });
+      if (!selfCheck.ok) log("      warning: this archive doesn't fully stand on its own");
+      else log("      self-check: nothing loads from the live web, nothing missing");
+      for (const line of describeReport(selfCheck)) log(`        ${line}`);
+    } catch (err) {
+      log(`      self-check failed to run: ${err}`);
+    } finally {
+      await browser.close().catch(() => {});
+    }
+  }
 
   // Commit: rotate the previous latest into versions/, or skip if unchanged.
   const commit = commitSnapshot(staging, outDir, { overwrite: opts.overwrite });
@@ -745,6 +769,7 @@ async function finishArchive(
     archivedTo: commit.archivedTo,
     filedAs: commit.filedAs,
     ...(keepJsReport ? { keepJs: keepJsReport } : {}),
+    ...(selfCheck ? { selfCheck } : {}),
     ...(opts.snapshot ? { snapshot: opts.snapshot } : {}),
   };
 }

@@ -78,6 +78,13 @@ Two entry points share the same capture/clean code:
      (discipline-altitude, spaces not hyphens — rules live in the planner
      prompt) and converges: `resolvePlan` feeds `libraryTags(outRoot)` into
      every planning call so the model reuses the library's vocabulary.
+     Before commit, `verifyArchive()` (`src/verify.ts`) opens the staged archive
+     over localhost with outside requests aborted, in three views (desktop,
+     dark 2x, phone 3x), and writes the result to `manifest.selfCheck`. Outside
+     loads and missing files are problems; iframes (left live by design),
+     assets already in the manifest as failed, and script errors are notes. It
+     reports, never blocks. `amber verify` runs it over a library, read-only.
+     Agent mode doesn't self-check.
 
   **Keep-js mode** (`src/keepjs.ts`) — preserves a page's own runtime when the
   experience *is* the JS (WebGL, scroll choreography). During the Playwright

@@ -9,6 +9,7 @@
  *   amber --plan plan.json https://example.com/post
  *   amber --overwrite https://example.com/post     # replace the latest, keep no history
  *   amber agent https://example.com/post           # Claude cleans interactively (hard pages)
+ *   amber verify                                   # check that saved archives stand on their own
  *   amber doctor                                   # check the environment
  *
  * Re-archiving a URL keeps history: the previous capture rotates into
@@ -29,6 +30,7 @@ const USAGE =
   "       amber agent [options] <url>\n" +
   "       amber serve [options] <slug-or-path>\n" +
   "       amber index [-o <dir>]\n" +
+  "       amber verify [-o <dir>] [<slug-or-path>...]\n" +
   "       amber doctor";
 
 const HELP = `amber — save a web page as a clean, self-contained offline folder
@@ -79,6 +81,9 @@ subcommands:
                      canvas/WebGL use of local media; localhost doesn't)
   index              rebuild the browsable library index (index.html at the
                      archive root) — it's also refreshed after every archive
+  verify [<slug>...] open saved archives (all of them by default) and report
+                     any that load from the live web or have missing files.
+                     Changes nothing; exits 1 when something's wrong
   doctor             check the environment: key, Playwright, yt-dlp, ffmpeg
 
 Re-archiving a URL keeps history: the previous capture rotates into
@@ -176,6 +181,46 @@ async function runIndexCli(args: string[]): Promise<number> {
   return 0;
 }
 
+/** `amber verify [<slug|path>...]` — check that archives are self-contained. */
+async function runVerifyCli(args: string[]): Promise<number> {
+  const usage = "usage: amber verify [-o <dir>] [<slug-or-path>...]";
+  let values, positionals;
+  try {
+    ({ values, positionals } = parseArgs({
+      args,
+      allowPositionals: true,
+      options: {
+        out: { type: "string", short: "o", default: defaultArchiveDir() },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    }));
+  } catch (err) {
+    console.error(`error: ${(err as Error).message}\n\n${usage}`);
+    return 2;
+  }
+  if (values.help) {
+    console.log(
+      `amber verify — check that saved archives stand on their own\n\n${usage}\n\n` +
+        "Opens each archive in Chromium as a desktop, a dark-mode high-density\n" +
+        "display and a phone, with the network blocked, and reports loads from the\n" +
+        "live web and missing files. With no arguments it checks every archive under\n" +
+        "the root, older versions included. Nothing is modified. Exits 1 when any\n" +
+        "archive has a problem. Content that only loads on hover or click isn't seen.",
+    );
+    return 0;
+  }
+  const { findArchives, verifyLibrary } = await import("./verify.js");
+  const { resolveArchiveDir } = await import("./serve.js");
+  const targets = positionals.length
+    ? positionals.map((name) => ({ name, dir: resolveArchiveDir(name, values.out!) }))
+    : findArchives(values.out!).map((name) => ({ name, dir: path.join(values.out!, name) }));
+  if (!targets.length) {
+    console.log(`No archives in ${values.out}`);
+    return 0;
+  }
+  return (await verifyLibrary(values.out!, targets)) > 0 ? 1 : 0;
+}
+
 /** `amber agent <url>` — the interactive-judgement escalation path. */
 async function runAgentCli(args: string[]): Promise<number> {
   let values, positionals;
@@ -222,6 +267,7 @@ async function main(): Promise<number> {
   if (process.argv[2] === "agent") return runAgentCli(process.argv.slice(3));
   if (process.argv[2] === "serve") return runServeCli(process.argv.slice(3));
   if (process.argv[2] === "index") return runIndexCli(process.argv.slice(3));
+  if (process.argv[2] === "verify") return runVerifyCli(process.argv.slice(3));
 
   let values, positionals;
   try {

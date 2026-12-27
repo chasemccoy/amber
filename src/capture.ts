@@ -337,6 +337,8 @@ export class Capturer {
       await this.localiseSrcset(el, htmlRel);
     }
     for (const el of $("video[src], audio[src]").toArray()) await localise(el, "src");
+    // Pictures inside SVG. (The parser files xlink:href under its local name.)
+    for (const el of $("image[href], feImage[href]").toArray()) await localise(el, "href");
     for (const el of $("[style]").toArray()) {
       const style = $(el).attr("style")!;
       $(el).attr("style", await this.rewriteInlineStyle(style, htmlRel));

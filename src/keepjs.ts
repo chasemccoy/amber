@@ -274,8 +274,10 @@ export async function applyKeepJs($: CheerioAPI, opts: KeepJsOptions): Promise<K
  * Second keep-js pass, run AFTER captureAssets: localise every resource the
  * render recorded that nothing in the final DOM references (the app loads them
  * by constructing URLs at runtime — video.src = "/films/x.mp4"), then embed a
- * url -> local-path map the shim's src patches consult. Original module chunks
- * are skipped: the flattened bundle already contains them.
+ * url -> local-path map the shim's src patches consult. Module chunks are
+ * skipped when they were flattened into a bundle, which already contains them.
+ * Without one, scripts are the app's lazy chunks, and webpack removes their
+ * tags once they've run, so the recording is the only trace of them.
  */
 export async function injectRuntimeAssets(
   $: CheerioAPI,
@@ -284,11 +286,13 @@ export async function injectRuntimeAssets(
   report: KeepJsReport,
 ): Promise<void> {
   const known = new Set(cap.assets.map((a) => a.url));
-  const SKIP = new Set(["document", "script", "xhr", "fetch", "ping", "beacon", "websocket", "eventsource"]);
+  const bundled = report.modulesBundled + report.inlineModulesBundled > 0;
+  const SKIP = new Set(["document", ...(bundled ? ["script"] : []), "xhr", "fetch", "ping", "beacon", "websocket", "eventsource"]);
   await fillNumericSequences(resources, report);
   for (const [url, res] of resources) {
     if (SKIP.has(res.resourceType ?? "")) continue;
     if (known.has(url)) continue;
+    if (res.resourceType === "script" && TRACKER_SRC.test(url)) continue;
     const asset = await cap.ensureAsset(url);
     if (asset?.ok) report.runtimeAssets++;
   }
@@ -1124,6 +1128,8 @@ const REPLAY_SHIM = `${SEEDED_RANDOM_SNIPPET}
     return out;
   };
   var mapAsset = function (v) {
+    // Next.js and others hand script.src a TrustedScriptURL object.
+    if (window.TrustedScriptURL && v instanceof TrustedScriptURL) v = String(v);
     if (typeof v !== 'string' || !v || /^(data:|blob:|file:|#|assets\\/)/.test(v)) return v;
     var m = getAssetMap();
     var abs = normalize(v);
@@ -1253,6 +1259,7 @@ const REPLAY_SHIM = `${SEEDED_RANDOM_SNIPPET}
   // (butterfly.so/pond draws its headline type this way).
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var XLINK_NS = 'http://www.w3.org/1999/xlink';
+  var SVG_IMAGE = /^(IMAGE|FEIMAGE)$/;
   var sprites = {};
   var spriteText = function (v) {
     if (/^data:/i.test(v)) {
@@ -1317,11 +1324,11 @@ const REPLAY_SHIM = `${SEEDED_RANDOM_SNIPPET}
       var local = inlineSprite(value);
       if (local) return origSetAttr.call(this, name, local);
     }
-    // src/poster are always loads. href is only a LOAD on <link>/<use> —
+    // src/poster are always loads. href is only a LOAD on <link>/<use>/<image> —
     // remapping (and fail-closing) an <a href> would destroy normal links.
     var isLoad = n === 'src' || n === 'poster' ||
-      ((n === 'href' || n === 'xlink:href') && (tag === 'LINK' || tag === 'USE'));
-    var map = isLoad && typeof value === 'string' ? mapAsset
+      ((n === 'href' || n === 'xlink:href') && (tag === 'LINK' || tag === 'USE' || SVG_IMAGE.test(tag)));
+    var map = isLoad && (typeof value === 'string' || (window.TrustedScriptURL && value instanceof TrustedScriptURL)) ? mapAsset
       : n === 'style' ? mapCss
       : (n === 'srcset' || n === 'imagesrcset') && typeof value === 'string' ? mapSrcset : null;
     if (map) {
@@ -1337,6 +1344,11 @@ const REPLAY_SHIM = `${SEEDED_RANDOM_SNIPPET}
       if (n === 'href' && (this.tagName || '').toUpperCase() === 'USE' && typeof value === 'string') {
         var local = inlineSprite(value);
         if (local) return origSetAttrNS.call(this, ns, name, local);
+      }
+      if (n === 'href' && SVG_IMAGE.test((this.tagName || '').toUpperCase()) && typeof value === 'string') {
+        var self = this, raw = value;
+        value = mapOrDefer(mapAsset, raw, function () { return self.getAttribute(name); },
+          function () { origSetAttrNS.call(self, ns, name, mapAsset(raw)); });
       }
       return origSetAttrNS.call(this, ns, name, value);
     };

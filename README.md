@@ -93,6 +93,7 @@ amber --at latest <url>         # the most recent Wayback capture — for dead s
 amber https://web.archive.org/web/20090615/http://example.com/   # same thing, from a Wayback URL
 amber agent <url>               # Claude cleans interactively — for pages the pipeline gets wrong
 amber serve <slug-or-path>      # view an archive over localhost (folder-layout keep-js archives)
+amber verify                    # check saved archives for live loads and missing files
 amber doctor                    # check the environment: key, Playwright, esbuild, yt-dlp, ffmpeg
 ```
 

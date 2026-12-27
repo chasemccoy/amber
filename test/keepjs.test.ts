@@ -133,7 +133,7 @@ test("injectRuntimeAssets localises JS-loaded resources and embeds the url map",
       return a;
     },
   };
-  const report = emptyReport();
+  const report = { ...emptyReport(), modulesBundled: 1 };
 
   await injectRuntimeAssets($, cap, resources, report);
 
@@ -407,4 +407,24 @@ test("finalizeKeepJsDelivery stores a big asset once and points the asset map at
   assert.match(html, /<style[^>]*media="print"/, "a stylesheet keeps its media query");
   assert.match(html, /__amberParsed\(\)<\/script>/);
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("injectRuntimeAssets keeps lazily loaded chunks when no bundle contains them, but not trackers", async () => {
+  // jimmyhmiller.com regression: webpack loads a chunk, runs it and removes
+  // its <script>, so nothing in the final DOM mentions it.
+  const $ = cheerio.load("<html><head></head><body></body></html>");
+  const resources = new Map<string, RenderedResource>([
+    ["https://example.com/_next/static/chunks/6179.js", res("js", "application/javascript", "script")],
+    ["https://www.googletagmanager.com/gtag/js?id=G-1", res("js", "application/javascript", "script")],
+  ]);
+  const cap = {
+    assets: [] as Array<{ url: string; localPath: string; ok: boolean }>,
+    async ensureAsset(url: string) {
+      const a = { url, localPath: "assets/static/6179.js", ok: true };
+      this.assets.push(a);
+      return a;
+    },
+  };
+  await injectRuntimeAssets($, cap, resources, emptyReport());
+  assert.deepEqual(cap.assets.map((a) => a.url), ["https://example.com/_next/static/chunks/6179.js"]);
 });

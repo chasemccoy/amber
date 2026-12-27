@@ -390,3 +390,21 @@ test("archiveFromDom versions snapshots and skips unchanged re-captures", async 
   // No staging dirs left lying around under the archive root.
   assert.ok(!fs.readdirSync(tmp).some((n) => n.startsWith(".amber-tmp-")));
 });
+
+test("captureAssets saves pictures inside SVG graphics, by href or xlink:href", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "amber-svg-"));
+  const cap = new Capturer(dir, { timeoutMs: 1000, insecureTLS: false });
+  const png = { contentType: "image/png", body: Buffer.from("PNG") };
+  cap.loadRender({
+    html: `<html><body><svg><image href="/a.png"/><image xlink:href="/b.png"/><use href="#local"/></svg></body></html>`,
+    finalUrl: "https://e.test/",
+    baseUrl: "https://e.test/",
+    resources: new Map([["https://e.test/a.png", png], ["https://e.test/b.png", png]]),
+  });
+  await cap.captureAssets();
+  const html = cap.$.html();
+  assert.match(html, /<image href="assets\/images\/a-[0-9a-f]{8}\.png"/);
+  assert.match(html, /<image xlink:href="assets\/images\/b-[0-9a-f]{8}\.png"/);
+  assert.match(html, /<use href="#local"/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
