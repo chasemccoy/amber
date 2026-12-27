@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.1 — 2026-12-27
+
+- `amber verify` lists files that had already failed to download at capture
+  time as notes, as intended, instead of as new problems.
+
 ## 0.9.0 — 2026-12-27
 
 - **Every archive is checked after it's built.** amber opens the finished page

@@ -48,6 +48,8 @@ interface Manifest {
   finalUrl?: string;
   sourceUrl?: string;
   assets?: Array<{ url: string; localPath?: string; ok?: boolean }>;
+  /** Failed downloads, as "<url>: <error>". They aren't listed in `assets`. */
+  assetErrors?: string[];
   keepJs?: { singleFile?: boolean };
 }
 
@@ -84,10 +86,9 @@ export function judgeRequests(
   // A root-relative reference amber couldn't localise ("/img/a.gif") lands on
   // the archive's own origin, so known failures are matched by path.
   const failedPaths = new Set<string>();
-  for (const a of manifest?.assets ?? []) {
-    if (a.ok) continue;
+  for (const e of manifest?.assetErrors ?? []) {
     try {
-      const u = new URL(a.url);
+      const u = new URL(/^\S+(?=: )/.exec(e)?.[0] ?? e);
       failedPaths.add(u.pathname + u.search);
     } catch {
       /* not a URL */

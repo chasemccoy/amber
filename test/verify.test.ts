@@ -36,7 +36,7 @@ test("a 404 is a missing file, unless the capture already recorded it as a faile
       { url: `${ORIGIN}/images/plus.gif`, type: "image", frame: false, status: 404 },
     ],
     ORIGIN,
-    { assets: [{ url: "http://kottke.org/images/plus.gif", ok: false }, { url: "http://kottke.org/ok.gif", ok: true }] },
+    { assetErrors: ["http://kottke.org/images/plus.gif: TypeError: fetch failed", "http://kottke.org/a.css?v=1: Error: HTTP 404"] },
   );
   assert.deepEqual(r.missing, ["assets/images/a b.png"]);
   assert.deepEqual(r.notSaved, ["images/plus.gif"]);
