@@ -12,9 +12,9 @@
  * `snapshotAt` becomes the archive's effective date (see snapshot.ts).
  */
 
-import { fetchRetrying } from "./capture.js";
+import { fetchRetrying, type RetryPolicy } from "./capture.js";
 import { decodeHtml } from "./charset.js";
-import { AmberError } from "./errors.js";
+import { AmberError, WaybackRefusedError } from "./errors.js";
 import type { FulfilledResponse } from "./render.js";
 
 export const WAYBACK_BASE = "https://web.archive.org";
@@ -23,12 +23,18 @@ export const WAYBACK_BASE = "https://web.archive.org";
 export const WAYBACK_USER_AGENT = "amber (+https://github.com/chasemccoy/amber)";
 
 /**
- * Etiquette for archive.org, from observation: it doesn't answer bursts with
- * 429 — it refuses TCP connections after ~10 rapid requests. Space requests
- * out and retry connection failures with real backoff.
+ * Etiquette for archive.org, from observation: it refuses TCP connections
+ * after ~10 rapid requests, so space requests out and retry connection
+ * failures with real backoff. A 429 is different: it means the connection has
+ * been flagged as abusive, for hours or longer, so the first one ends the run.
+ * (With a Memento-Datetime it's a capture of some old site's own 429.)
  */
 export const WAYBACK_REQUEST_DELAY_MS = 500;
-export const WAYBACK_RETRY = { attempts: 5, baseDelayMs: 2000 } as const;
+export const WAYBACK_RETRY: RetryPolicy = {
+  attempts: 5,
+  baseDelayMs: 2000,
+  refused: (res) => (res.status === 429 && !res.headers.has("memento-datetime") ? new WaybackRefusedError() : null),
+};
 
 export interface WaybackRef {
   /** Timestamp as given — 4 to 14 digits (YYYY … YYYYMMDDhhmmss). */
@@ -157,7 +163,7 @@ export async function fetchWaybackPage(
 ): Promise<WaybackPage> {
   const base = opts.base ?? WAYBACK_BASE;
   const url = waybackFetchUrl(ref.timestamp, ref.originalUrl, base);
-  const res = await fetchRetrying(url, { headers: { "User-Agent": WAYBACK_USER_AGENT }, redirect: "follow" }, opts.retry ?? WAYBACK_RETRY);
+  const res = await fetchRetrying(url, { headers: { "User-Agent": WAYBACK_USER_AGENT }, redirect: "follow" }, { ...WAYBACK_RETRY, ...opts.retry });
 
   // Memento-Datetime is present on every replayed capture — including a
   // captured error page — and absent from Wayback's own "not archived" page.
@@ -202,7 +208,8 @@ export async function fetchWaybackPage(
  * `timestamp` and handed to the browser, so the page runs against its own
  * era's assets while believing it's on its original origin. Fetches are
  * serialised and spaced (archive.org refuses bursts), results cached per URL,
- * and `seed` pre-answers URLs already fetched (the page itself).
+ * and `seed` pre-answers URLs already fetched (the page itself). Once the
+ * archive refuses one (429), every later request rejects unsent.
  */
 export function waybackFulfiller(
   timestamp: string,
@@ -232,12 +239,14 @@ export function waybackFulfiller(
         const res = await fetchRetrying(
           waybackFetchUrl(timestamp, url, base),
           { headers: { "User-Agent": WAYBACK_USER_AGENT }, redirect: "follow" },
-          opts.retry ?? WAYBACK_RETRY,
+          { ...WAYBACK_RETRY, ...opts.retry },
         );
         const body = Buffer.from(await res.arrayBuffer());
         opts.onFetch?.(url, res.status);
         return { status: res.status, contentType: res.headers.get("content-type") ?? "", body };
-      } catch {
+      } catch (err) {
+        // Left rejected, the chain fails every later request without sending it.
+        if (err instanceof WaybackRefusedError) throw err;
         opts.onFetch?.(url, 0);
         return null;
       }

@@ -192,7 +192,9 @@ archive** — so the era's JavaScript runs against the era's assets, and a 2010
 carousel spins in the archive the way it did in 2010. Re-running a historical
 capture with `--overwrite` replaces that version in place (never the root).
 archive.org is fetched politely throughout — sequentially, spaced out, with
-backoff — so a keep-js render of an asset-heavy old page takes a few minutes.
+backoff — so a keep-js render of an asset-heavy old page takes a few minutes. If it
+answers "429 Too Many Requests", amber stops there and saves nothing, since
+asking again can make a block last longer.
 
 ## What you get
 

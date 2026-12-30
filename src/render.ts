@@ -8,7 +8,7 @@
  */
 
 import { pathToFileURL } from "node:url";
-import { AmberError } from "./errors.js";
+import { AmberError, WaybackRefusedError } from "./errors.js";
 import { decodeHtml } from "./charset.js";
 
 export const USER_AGENT =
@@ -160,6 +160,7 @@ export async function renderPage(url: string, opts: RenderOptions): Promise<Rend
   // static fetches) don't load Playwright at startup.
   const chromium = await loadChromium();
   const browser = await chromium.launch();
+  let refused: WaybackRefusedError | undefined;
   try {
     const context = await browser.newContext({
       userAgent: USER_AGENT,
@@ -185,7 +186,12 @@ export async function renderPage(url: string, opts: RenderOptions): Promise<Rend
             r = { ...r, ...transformed(r.body, r.contentType) };
           }
           await route.fulfill({ status: r.status, headers: { "content-type": r.contentType }, body: r.body });
-        } catch {
+        } catch (err) {
+          if (err instanceof WaybackRefusedError && !refused) {
+            refused = err;
+            await browser.close().catch(() => {}); // fails the render now, not at its timeout
+            return;
+          }
           await route.abort("failed").catch(() => {});
         }
       });
@@ -260,7 +266,10 @@ export async function renderPage(url: string, opts: RenderOptions): Promise<Rend
     } catch {
       /* no thumbnail — the library shows a blank cell */
     }
+    if (refused) throw refused;
     return { html, finalUrl, baseUrl: finalUrl, resources, thumbnail };
+  } catch (err) {
+    throw refused ?? err;
   } finally {
     await browser.close();
   }

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.2 — 2026-12-30
+
+- A "429 Too Many Requests" from the Wayback Machine now ends the capture at
+  that request. amber used to ask up to five times for every file, which could
+  make a block last longer, and could save a page with most of its files
+  missing. Nothing is saved, and the message says what to do.
+
 ## 0.9.1 — 2026-12-27
 
 - `amber verify` lists files that had already failed to download at capture

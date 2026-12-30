@@ -34,7 +34,7 @@ import {
   waybackViewUrl,
   type WaybackRef,
 } from "./wayback.js";
-import { AmberError } from "./errors.js";
+import { AmberError, WaybackRefusedError } from "./errors.js";
 import type { CleanupPlan, CaptureOptions } from "./types.js";
 
 // Empty-when-JS-hasn't-run mount points for the common SPA frameworks.
@@ -264,6 +264,7 @@ export async function archiveUrl(url: string, opts: ArchiveOptions): Promise<Arc
     try {
       return await archiveOnce(url, { ...opts, keepJs: true }, plan);
     } catch (retryErr) {
+      if (retryErr instanceof WaybackRefusedError) throw retryErr; // the fallback would only ask again
       const why = (retryErr instanceof Error ? retryErr.message : String(retryErr)).split("\n")[0];
       log(`      keep-js capture failed (${why}); keeping the static archive`);
       return await archiveOnce(url, { ...opts, autoKeepJs: false }, err.plan);
@@ -489,6 +490,7 @@ async function archiveWayback(
       cap.loadRender(r);
       log(`      ${served} request(s) served from the archive during the render`);
     } catch (err) {
+      if (err instanceof WaybackRefusedError) throw err; // so would a static capture
       const why = (err instanceof Error ? err.message : String(err)).split("\n")[0];
       log(`      keep-js render unavailable (${why}); archiving statically`);
       keepJs = false;

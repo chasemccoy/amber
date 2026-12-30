@@ -13,18 +13,22 @@ import type { CheerioAPI } from "cheerio";
 import type { Element } from "domhandler";
 import { USER_AGENT, type RenderResult, type RenderedResource } from "./render.js";
 import { decodeCss, decodeHtml } from "./charset.js";
+import { WaybackRefusedError } from "./errors.js";
 import type { Asset } from "./types.js";
 
 export interface RetryPolicy {
   attempts: number;
   /** First wait; doubles each retry (with jitter), capped at 30s. */
   baseDelayMs: number;
+  /** Return an error to give up on this response at once, retryable or not. */
+  refused?: (res: Response) => Error | null;
 }
 
 /**
  * `fetch` with a polite retry: transient network errors (connection refused,
- * reset, timeout — the Wayback Machine throttles at the TCP layer, never with
- * a 429) and 429/503/502/504 responses, honouring Retry-After when present.
+ * reset, timeout) and 429/503/502/504 responses, honouring Retry-After when
+ * present. `policy.refused` can end it early: a Wayback 429 is a block, not a
+ * request to slow down (see WAYBACK_RETRY).
  * A non-retryable status is returned as-is; a deterministic failure (bad
  * URL, redirect loop) is thrown at once rather than replayed N times.
  */
@@ -47,6 +51,8 @@ export async function fetchRetrying(
       await sleep(backoff(attempt));
       continue;
     }
+    const refused = policy.refused?.(res);
+    if (refused) throw refused;
     if (!RETRYABLE.has(res.status) || attempt === policy.attempts) return res;
     const retryAfter = Number(res.headers.get("retry-after"));
     await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter, 30) * 1000 : backoff(attempt));
@@ -242,6 +248,7 @@ export class Capturer {
     try {
       got = await this.getBytes(absUrl);
     } catch (err) {
+      if (err instanceof WaybackRefusedError) throw err; // not a missing asset: stop asking
       const asset: Asset = { url: absUrl, localPath: "", contentType: "", ok: false, note: String(err) };
       this.cache.set(absUrl, asset);
       this.errors.push(`${absUrl}: ${err}`);

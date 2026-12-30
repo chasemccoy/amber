@@ -318,6 +318,55 @@ test("a Wayback capture older than an existing live capture is filed as a versio
   }
 });
 
+/** A Wayback Machine that serves the page, then blocks everything after it. */
+async function serveRefusal(pageToo: boolean): Promise<{ server: Server; base: string; log: string[] }> {
+  const log: string[] = [];
+  const server = createServer((req, res) => {
+    log.push(req.url!);
+    if (!pageToo && /\/http:\/\/old\.example\.test\/$/.test(req.url!)) {
+      res.setHeader("memento-datetime", "Mon, 15 Jun 2009 08:30:00 GMT");
+      res.setHeader("content-type", "text/html; charset=iso-8859-1");
+      return res.end(OLD_PAGE);
+    }
+    res.statusCode = 429;
+    res.end("<h1>429 Too Many Requests</h1>");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { server, base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, log };
+}
+
+test("a 429 from the Wayback Machine ends the capture at that request and saves nothing", async () => {
+  for (const pageToo of [true, false]) {
+    const { server, base, log } = await serveRefusal(pageToo);
+    const outRoot = fs.mkdtempSync(path.join(os.tmpdir(), "amber-wb-"));
+    try {
+      await assert.rejects(
+        archiveUrl(`${base}/web/20090615083000/http://old.example.test/`, { ...OPTS, outRoot, backend: "auto", wayback: { base, requestDelayMs: 0 } }),
+        { name: "WaybackRefusedError" },
+      );
+      assert.equal(log.length, pageToo ? 1 : 2, `nothing asked after the refusal: ${log.join(" ")}`);
+      assert.deepEqual(fs.readdirSync(outRoot), [], "no half-made archive left behind");
+    } finally {
+      server.close();
+      fs.rmSync(outRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test("waybackFulfiller sends nothing more once the archive has answered 429", async () => {
+  const { server, base, log } = await serveRefusal(true);
+  try {
+    const { waybackFulfiller } = await import("../src/wayback.js");
+    const fulfill = waybackFulfiller("20090615083000", { base, delayMs: 0 });
+    const results = await Promise.allSettled(["a", "b", "c"].map((n) => fulfill(`http://old.example.test/${n}.js`, "script")));
+    assert.deepEqual(results.map((r) => r.status), ["rejected", "rejected", "rejected"]);
+    await assert.rejects(fulfill("http://old.example.test/later.js", "script"), { name: "WaybackRefusedError" });
+    assert.equal(log.length, 1);
+  } finally {
+    server.close();
+  }
+});
+
 test("Wayback guards: a redirect off the archive, a calendar URL, and an empty --at are errors, not archives", async () => {
   const { server, base, log } = await serveWayback();
   const outRoot = fs.mkdtempSync(path.join(os.tmpdir(), "amber-wb-"));

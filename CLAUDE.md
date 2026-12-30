@@ -133,9 +133,12 @@ Two entry points share the same capture/clean code:
   URL is canonicalised (`www.` added, trailing slash DOUBLED, `:80`) —
   `canonicalOriginalUrl()` cleans it; the original Content-Type is promoted to
   the live header with charset only if the origin sent one; throttling is TCP
-  connection refusal after ~10 rapid requests, never 429 — hence
+  connection refusal after ~10 rapid requests — hence
   `fetchRetrying` retries network errors with backoff and Wayback fetches are
-  spaced (`WAYBACK_REQUEST_DELAY_MS`). The manifest gets `snapshotAt` (the
+  spaced (`WAYBACK_REQUEST_DELAY_MS`). A 429 without `Memento-Datetime` is a
+  block on the whole connection (seen December 2026, lasting many hours):
+  `WaybackRefusedError` ends the archive at the first one, with no retry and
+  no fallback to another mode. The manifest gets `snapshotAt` (the
   capture's moment — the snapshot's EFFECTIVE date) and `wayback` provenance;
   `commitSnapshot` files a capture older than the current latest straight into
   `versions/` (root = newest effective date; `--overwrite` on an older
